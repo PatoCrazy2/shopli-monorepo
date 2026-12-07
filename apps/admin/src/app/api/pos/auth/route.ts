@@ -61,9 +61,15 @@ export async function POST(req: Request) {
 
     const { email, pin, turnstileToken } = result.data;
 
-    // 3. Buscar al usuario por email para verificar bloqueo y credenciales
-    const user = await db.user.findUnique({
-      where: { email },
+    // 3. Buscar al usuario por email (case-insensitive para evitar fallos por autocapitalización móvil)
+    const normalizedEmail = email.trim();
+    const user = await db.user.findFirst({
+      where: {
+        email: {
+          equals: normalizedEmail,
+          mode: "insensitive",
+        },
+      },
       select: {
         id: true,
         name: true,

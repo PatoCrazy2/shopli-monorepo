@@ -3,6 +3,7 @@ import { Loader2, Settings, ArrowLeft, ShieldAlert, Clock, Mail, Lock, Delete } 
 import { db, type LocalUser } from '../../lib/db';
 import { PWASettingsModal } from '../../components/PWASettingsModal';
 import { PWAInstallPrompt } from '../../components/PWAInstallPrompt';
+import { TurnstileWidget } from '../../components/TurnstileWidget';
 import type { LoginResult } from '../../contexts/AuthContext';
 
 const AVATAR_PALETTES: readonly [string, string][] = [
@@ -166,14 +167,7 @@ export function LoginForm({
     };
 
     const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
-
-    useEffect(() => {
-        if (typeof window !== 'undefined') {
-            (window as any).onPosTurnstileCallback = (token: string) => {
-                setTurnstileToken(token);
-            };
-        }
-    }, []);
+    const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
     // Soporte para teclado físico (0-9, Backspace, Enter) cuando hay un usuario seleccionado
     useEffect(() => {
@@ -209,6 +203,7 @@ export function LoginForm({
                 if (!result.success) {
                     setErrorMessage(result.error || 'PIN incorrecto');
                     setPin('');
+                    setTurnstileResetKey((prev) => prev + 1);
 
                     if (result.requiresReauth) {
                         setEmail(selectedUser?.email || '');
@@ -306,9 +301,12 @@ export function LoginForm({
                             <input
                                 id="email"
                                 type="email"
+                                autoCapitalize="none"
+                                autoCorrect="off"
+                                autoComplete="email"
                                 value={email}
                                 onChange={(e) => setEmail(e.target.value)}
-                                placeholder="Correo electrónico"
+                                placeholder="Correo de cajero o encargado"
                                 required
                                 className="w-full h-14 pl-11 pr-5 rounded-full border border-zinc-200 bg-white text-black text-sm placeholder:text-zinc-400 focus:outline-none focus:border-black focus:ring-1 focus:ring-black shadow-xs"
                             />
@@ -334,15 +332,11 @@ export function LoginForm({
                             />
                         </div>
 
-                        {import.meta.env.VITE_TURNSTILE_SITE_KEY && (
-                            <div className="flex justify-center my-1">
-                                <div
-                                    className="cf-turnstile"
-                                    data-sitekey={import.meta.env.VITE_TURNSTILE_SITE_KEY}
-                                    data-callback="onPosTurnstileCallback"
-                                />
-                            </div>
-                        )}
+                        <TurnstileWidget
+                            onToken={setTurnstileToken}
+                            resetKey={turnstileResetKey}
+                            theme="light"
+                        />
 
                         <button
                             type="submit"
