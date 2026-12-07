@@ -4,6 +4,7 @@ import { apiClient } from './api-client';
 export type PushResult = {
   success: boolean;
   reason?: string;
+  statusCode?: number;
   pushed?: {
     turnos: number;
     ventas: number;
@@ -12,6 +13,25 @@ export type PushResult = {
     auditoriasDinamicas: number;
   };
 };
+
+// Cola en memoria como respaldo cuando navigator.locks no está disponible (ej. tests / WebViews antiguos)
+let inMemoryPushQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Ejecuta una operación de push de forma estrictamente serializada entre pestañas y el Service Worker
+ * usando Web Locks API ('shopli-pos-sync-push'), evitando carreras concurrentes y lecturas duplicadas de PENDING.
+ */
+async function withExclusivePushLock<T>(fn: () => Promise<T>): Promise<T> {
+  if (typeof navigator !== 'undefined' && (navigator as any).locks?.request) {
+    return (navigator as any).locks.request('shopli-pos-sync-push', fn);
+  }
+  const run = inMemoryPushQueue.then(fn, fn);
+  inMemoryPushQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
 
 export async function buildPushPayload() {
   // Extraemos todos los registros con sync_status === 'PENDING'
@@ -133,6 +153,10 @@ export async function buildPushPayload() {
 }
 
 export async function pushToCloud(): Promise<PushResult> {
+  return withExclusivePushLock(() => executePushToCloud());
+}
+
+async function executePushToCloud(): Promise<PushResult> {
   // Comprobación rápida para prevenir llamadas innecesarias si el dispositivo reporta offline
   if (!navigator.onLine) {
     return { success: false, reason: 'offline' };
@@ -198,7 +222,13 @@ export async function pushToCloud(): Promise<PushResult> {
       method: 'POST',
       params,
       headers,
-      body: payload
+      body: payload,
+      onResponseHeaders: async (resHeaders) => {
+        const renewed = resHeaders.get('x-renewed-sync-token');
+        if (renewed) {
+          await db.meta.put({ key: 'syncToken', value: renewed });
+        }
+      },
     });
 
     // Reconciliación Local (ACK). Si es 200 OK, procedemos a marcar como 'SYNCED'
@@ -206,6 +236,7 @@ export async function pushToCloud(): Promise<PushResult> {
       // Limpiar banderas de suspensión y revocación si hubo éxito
       await db.meta.put({ key: 'subscriptionSuspended', value: false });
       await db.meta.put({ key: 'tokenRevoked', value: false });
+      await db.meta.put({ key: 'syncAuthExpired', value: false });
 
       const {
         turnos: procTurnos = [],
@@ -290,13 +321,25 @@ export async function pushToCloud(): Promise<PushResult> {
     if (error?.status === 401 && (error?.data?.error === 'TOKEN_REVOKED' || error?.message?.includes('revocado'))) {
       console.warn('⚠️ Token POS revocado durante Push (HTTP 401 TOKEN_REVOKED). Bloqueando terminal.');
       await db.meta.put({ key: 'tokenRevoked', value: true });
-      return { success: false, reason: 'token_revoked' };
+      return { success: false, reason: 'token_revoked', statusCode: 401 };
+    }
+
+    if (error?.status === 401) {
+      console.warn('⚠️ Token POS expirado o inválido durante Push (HTTP 401). Requiere renovación sin borrar datos.');
+      await db.meta.put({ key: 'syncAuthExpired', value: true });
+      return { success: false, reason: 'auth_expired', statusCode: 401 };
     }
 
     if (error?.status === 402 || error?.isSubscriptionSuspended) {
       console.warn('⚠️ Suscripción de empresa suspendida durante Push (HTTP 402).');
       await db.meta.put({ key: 'subscriptionSuspended', value: true });
-      return { success: false, reason: 'subscription_suspended' };
+      return { success: false, reason: 'subscription_suspended', statusCode: 402 };
+    }
+
+    if (error?.status === 422) {
+      const detail = error?.data?.details || error?.message || 'Discrepancia de precios con el catálogo actual.';
+      console.error('⚠️ Rechazo Zero-Trust en Push (HTTP 422):', detail);
+      return { success: false, reason: `price_mismatch: ${detail}`, statusCode: 422 };
     }
 
     // Manejo de errores de red precisos (Ej: Cuando el fetch colapsa por red no disponible)
@@ -304,6 +347,10 @@ export async function pushToCloud(): Promise<PushResult> {
       return { success: false, reason: 'offline' };
     }
     console.error("Push sync exception:", error);
-    return { success: false, reason: error.message || String(error) };
+    return {
+      success: false,
+      reason: error.message || String(error),
+      statusCode: typeof error?.status === 'number' ? error.status : undefined,
+    };
   }
 }

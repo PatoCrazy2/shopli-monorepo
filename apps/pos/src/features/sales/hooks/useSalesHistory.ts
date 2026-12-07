@@ -91,11 +91,21 @@ export function useSalesHistory() {
                 await db.cart.clear();
             });
 
-            // Registrar el intento de Background Sync de inmediato si estamos en entorno productivo/PWA
-            await registerBackgroundSync();
-
+            // Si hay red activa, enviamos por el hilo principal serializado y solo delegamos a Background Sync si falla.
+            // Si el dispositivo está offline, registramos Background Sync para que el Service Worker despierte al volver internet.
             if (navigator.onLine) {
-                pushToCloud().catch(err => console.error("Error pushing sale immediately:", err));
+                pushToCloud()
+                    .then((res) => {
+                        if (!res.success) {
+                            registerBackgroundSync();
+                        }
+                    })
+                    .catch((err) => {
+                        console.error("Error pushing sale immediately:", err);
+                        registerBackgroundSync();
+                    });
+            } else {
+                await registerBackgroundSync();
             }
 
             return newSale;

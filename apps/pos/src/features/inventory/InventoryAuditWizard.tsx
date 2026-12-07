@@ -39,10 +39,10 @@ export default function InventoryAuditWizard() {
             // 1. Activar pantalla completa de sincronización a nivel raíz y silenciar HardStopSyncScreen
             await db.meta.put({ key: 'isClosingShiftSync', value: 'syncing' });
 
-            // 2. Cerrar turno en Dexie
-            await closeShift(physicalAmountPassed);
+            // 2. Cerrar turno en Dexie sin disparar push duplicado (este flujo orquesta el único push atómico)
+            await closeShift(physicalAmountPassed, { skipPush: true });
 
-            // 3. Subir ventas, turno y auditoría a la nube
+            // 3. Subir ventas, turno y auditoría a la nube en un único lote serializado
             const pushResult = await pushToCloud();
 
             if (pushResult.success) {
@@ -60,7 +60,7 @@ export default function InventoryAuditWizard() {
 
     const handleButtonClick = async () => {
         const isLastItem = currentIndex === auditProducts.length - 1;
-        const willComplete = handleNext();
+        const willComplete = await handleNext();
         if (isLastItem && willComplete) {
             await handleCompleteClosing();
         }

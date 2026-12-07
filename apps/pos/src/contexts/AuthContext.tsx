@@ -28,9 +28,78 @@ export interface Shift {
 export interface LoginResult {
     success: boolean;
     error?: string;
+    requiresReauth?: boolean;
     lockedUntil?: number;
     isDeviceLocked?: boolean;
     isPermanentLock?: boolean;
+}
+
+export interface RefreshSyncSessionResult {
+    success: boolean;
+    error?: string;
+}
+
+/**
+ * Renueva la credencial de sincronización (syncToken) del dispositivo autenticado
+ * contra POST /api/pos/auth SIN purgar datos locales pendientes (ventas, turnos, auditorías),
+ * verificando aislamiento estricto de tenant (misma empresaId).
+ */
+export async function refreshPosSyncToken(
+    email: string,
+    pin: string,
+    turnstileToken?: string | null
+): Promise<RefreshSyncSessionResult> {
+    if (!navigator.onLine) {
+        return {
+            success: false,
+            error: 'Sin conexión a internet. Conéctese a una red para renovar la sesión.',
+        };
+    }
+
+    try {
+        const existingEmpresaRecord = await db.meta.get('empresaId');
+        const currentEmpresaId = existingEmpresaRecord?.value;
+
+        const data = await apiClient<{
+            id: string;
+            empresa_id: string;
+            sync_token?: string;
+        }>('pos/auth', {
+            method: 'POST',
+            body: { email: email.trim(), pin, turnstileToken },
+        });
+
+        if (currentEmpresaId && data.empresa_id !== currentEmpresaId) {
+            return {
+                success: false,
+                error: 'Esta cuenta pertenece a otra empresa. Usa un usuario de la empresa actual para no perder las ventas pendientes.',
+            };
+        }
+
+        if (!data.sync_token) {
+            return {
+                success: false,
+                error: 'El servidor no devolvió un token de sincronización válido.',
+            };
+        }
+
+        await db.meta.put({ key: 'empresaId', value: data.empresa_id });
+        await db.meta.put({ key: 'syncToken', value: data.sync_token });
+        await db.meta.put({ key: 'syncAuthExpired', value: false });
+        await db.meta.put({ key: 'tokenRevoked', value: false });
+        await db.meta.put({ key: 'subscriptionSuspended', value: false });
+        await db.meta.put({ key: 'lastOnlineVerification', value: new Date().toISOString() });
+
+        // Descargar catálogo/precios frescos ahora que el token fue renovado
+        await pullFromCloud();
+
+        return { success: true };
+    } catch (error: any) {
+        return {
+            success: false,
+            error: error?.message || 'Credenciales inválidas o error al renovar la sesión.',
+        };
+    }
 }
 
 interface AuthContextType {
@@ -41,7 +110,7 @@ interface AuthContextType {
     login: (pin: string, email?: string, userId?: string, turnstileToken?: string | null) => Promise<LoginResult>;
     logout: () => void;
     openShift: (initialAmount: number, branchId: string) => Promise<void>;
-    closeShift: (physicalAmount: number) => Promise<void>;
+    closeShift: (physicalAmount: number, options?: { skipPush?: boolean }) => Promise<void>;
     unlockUser: (userId: string) => Promise<void>;
 }
 
@@ -133,9 +202,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                     body: { email, pin, turnstileToken }
                 });
                 
-                // Blindaje Multi-Tenant: Si el dispositivo tenía datos de otra empresa, purgamos todo antes de registrar la nueva
+                // Blindaje Multi-Tenant: Solo purgar si el dispositivo pertenecía a OTRA empresa distinta.
+                // Si es la misma empresa (re-autenticación por token expirado), conservamos intactas las ventas/turnos PENDING.
                 const existingEmpresaRecord = await db.meta.get('empresaId');
-                if (existingEmpresaRecord?.value !== data.empresa_id) {
+                if (existingEmpresaRecord?.value && existingEmpresaRecord.value !== data.empresa_id) {
                     await purgeAllTenantData();
                 }
 
@@ -145,6 +215,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                     await db.meta.put({ key: 'syncToken', value: data.sync_token });
                 }
                 await db.meta.put({ key: 'tokenRevoked', value: false });
+                await db.meta.put({ key: 'syncAuthExpired', value: false });
                 await db.meta.put({ key: 'lastOnlineVerification', value: new Date().toISOString() });
 
                 // Hacemos el pull limpio para descargar el catálogo de esa empresa
@@ -188,7 +259,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             // Login offline-first regular
             if (navigator.onLine) {
                 try {
-                    await pullFromCloud();
+                    const pullRes = await pullFromCloud();
+                    if (pullRes.reason === 'auth_expired') {
+                        return {
+                            success: false,
+                            requiresReauth: true,
+                            error: 'La credencial de sincronización expiró por inactividad. Ingresa tu correo y PIN para renovarla y actualizar precios antes de vender.',
+                        };
+                    }
                 } catch (e) {
                     console.warn('Error silencioso al jalar catálogo durante el login:', e);
                 }
@@ -380,7 +458,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
     };
 
-    const closeShift = async (physicalAmount: number) => {
+    const closeShift = async (physicalAmount: number, options?: { skipPush?: boolean }) => {
         if (!activeShift) return;
 
         const closedShift = {
@@ -400,7 +478,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         localStorage.removeItem('pos_shift');
         console.log('Shift closed. Physical amount recorded:', physicalAmount, closedShift);
 
-        if (navigator.onLine) {
+        if (!options?.skipPush && navigator.onLine) {
             pushToCloud().catch(err => console.error("Error pushing shift close immediately:", err));
         }
     };

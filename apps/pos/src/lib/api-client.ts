@@ -1,6 +1,7 @@
 type ApiClientOptions = Omit<RequestInit, 'body'> & { 
   body?: unknown;
   params?: Record<string, string>;
+  onResponseHeaders?: (headers: Headers) => void | Promise<void>;
 };
 
 export async function apiClient<T>(endpoint: string, options?: ApiClientOptions): Promise<T> {
@@ -37,7 +38,7 @@ export async function apiClient<T>(endpoint: string, options?: ApiClientOptions)
     headers.set('Content-Type', 'application/json');
   }
 
-  const { body, ...restOptions } = options || {};
+  const { body, params: _params, onResponseHeaders, ...restOptions } = options || {};
 
   const fetchOptions: RequestInit = {
     ...restOptions,
@@ -71,6 +72,10 @@ export async function apiClient<T>(endpoint: string, options?: ApiClientOptions)
     (error as any).data = parsedBody;
     (error as any).isSubscriptionSuspended = response.status === 402;
     throw error;
+  }
+
+  if (onResponseHeaders) {
+    await onResponseHeaders(response.headers);
   }
 
   // Handle 204 No Content
