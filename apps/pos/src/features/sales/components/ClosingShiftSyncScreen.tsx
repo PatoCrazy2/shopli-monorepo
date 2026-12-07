@@ -25,6 +25,16 @@ export function ClosingShiftSyncScreen() {
     };
 
     useEffect(() => {
+        if (closingSyncRecord === 'syncing') {
+            // Anti-cuelgue: si la bandera quedó huérfana tras un refresh o fallo inesperado,
+            // liberamos la pantalla después de 12s para delegar a HardStopSyncScreen (si hay pendientes) o continuar.
+            const safetyTimeout = setTimeout(() => {
+                db.meta.delete('isClosingShiftSync').catch(() => undefined);
+            }, 12000);
+
+            return () => clearTimeout(safetyTimeout);
+        }
+
         if (closingSyncRecord === 'success') {
             hasNavigated.current = false;
             setCountdown(4);
@@ -91,7 +101,7 @@ export function ClosingShiftSyncScreen() {
                         {/* Botón táctil híbrido: acción inmediata o espera con cuenta regresiva */}
                         <button
                             onClick={navigateToLogin}
-                            className="mt-6 inline-flex items-center justify-center gap-2 h-12 px-6 rounded-xl bg-black text-white font-semibold text-sm hover:bg-zinc-800 active:scale-[0.98] transition-all shadow-sm"
+                            className="mt-6 inline-flex items-center justify-center gap-2 h-12 px-6 rounded-xl bg-black text-white font-semibold text-sm hover:bg-zinc-800 active:scale-[0.98] shadow-sm cursor-pointer"
                         >
                             <span>Ir al inicio ahora</span>
                             <span className="text-zinc-400 font-normal">({countdown}s)</span>

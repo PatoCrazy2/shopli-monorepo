@@ -53,6 +53,11 @@ export function AnalyticsClient({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"finanzas" | "operaciones" | "catalogo">("finanzas");
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => {
+    setMounted(true);
+  }, []);
 
   const isFirstRender = useRef(true);
   const rangePopoverRef = useRef<HTMLDivElement>(null);
@@ -340,7 +345,7 @@ export function AnalyticsClient({
                       <h3 className="text-[11px] font-bold tracking-widest uppercase text-zinc-900 dark:text-zinc-100">Flujo de Ingresos</h3>
                    </div>
                    <div className="w-full flex-1">
-                     {data.dateSales.length === 0 ? <EmptyState /> : (
+                     {data.dateSales.length === 0 ? <EmptyState /> : mounted ? (
                          <ResponsiveContainer width="100%" height="100%">
                            <AreaChart data={data.dateSales}>
                              <CartesianGrid strokeDasharray="4 4" vertical={false} stroke="currentColor" className="text-zinc-200 dark:text-zinc-800" />
@@ -353,6 +358,8 @@ export function AnalyticsClient({
                              <Area type="monotone" dataKey="totalSales" stroke="#18181b" strokeWidth={2} fillOpacity={0.05} fill="#18181b" className="dark:stroke-zinc-300 dark:fill-zinc-300" />
                            </AreaChart>
                          </ResponsiveContainer>
+                     ) : (
+                         <div className="h-full w-full" aria-hidden="true" />
                      )}
                    </div>
                  </div>
@@ -362,7 +369,7 @@ export function AnalyticsClient({
                         <h3 className="text-[11px] font-bold tracking-widest uppercase text-zinc-900 dark:text-zinc-100">Desglose de Gastos</h3>
                     </div>
                     <div className="w-full flex-1">
-                        {data.expensesByCategory.length === 0 ? <EmptyState /> : (
+                        {data.expensesByCategory.length === 0 ? <EmptyState /> : mounted ? (
                             <ResponsiveContainer width="100%" height="100%">
                                 <PieChart>
                                     <Pie data={data.expensesByCategory} innerRadius={60} outerRadius={80} paddingAngle={2} dataKey="value">
@@ -383,6 +390,8 @@ export function AnalyticsClient({
                                     <Legend verticalAlign="bottom" height={36} iconType="circle" wrapperStyle={{ fontSize: '10px', fontFamily: 'monospace', textTransform: 'uppercase' }} />
                                 </PieChart>
                             </ResponsiveContainer>
+                        ) : (
+                            <div className="h-full w-full" aria-hidden="true" />
                         )}
                     </div>
                  </div>
