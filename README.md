@@ -78,8 +78,9 @@ The database partition model enforces tenant separation at the query layer.
 ### Idempotent Sync Protocol (Outbox Pattern)
 Transactions completed at the edge are buffered locally in an IndexedDB write-ahead outbox.
 * **UUID-V4 Resolution:** The POS client assigns immutable client-side UUIDs to all entities immediately.
-* **Native Sync API:** The PWA Service Worker leverages the browser's native Background Sync API (`self.addEventListener('sync')`). When connectivity drops and returns, the browser executes the sync callback in the background, ensuring outbox payloads are delivered even if the user closes the PWA tab.
-* **Idempotency Guard:** The server deduplicates incoming payloads using database unique constraints on transaction IDs. Re-transmitted payloads are processed cleanly without duplicating sales or expense logs.
+* **Single-Flight Client Lock & Native Sync API:** Outbox pushes (`pushToCloud`) are serialized across browser tabs and the PWA Service Worker (`self.addEventListener('sync')`) using the Web Locks API (`shopli-pos-sync-push`, with an in-memory promise queue fallback). Online sales and shift closings push directly from the active flow and only fall back to Background Sync when offline or on failure.
+* **Concurrent-Safe Server Serialization:** `POST /api/pos/sync/push` acquires a tenant-scoped PostgreSQL transactional advisory lock (`pg_advisory_xact_lock(hashtext(empresaId))`) inside `db.$transaction`, eliminating check-then-insert `P2002` race conditions and duplicate delta stock deductions when concurrent requests arrive.
+* **Shift-Close Recovery:** `ClosingShiftSyncScreen` enforces a 12-second safety timeout for orphaned syncing states, and `HardStopSyncScreen` surfaces the real failure reason (`offline`, `auth_expired`, `422`, `402`, or HTTP status) across all pending entities (`sales`, `turnos`, `audits`, `gastos`, `dynamicAudits`).
 
 ### Delta-Based Incremental Sync & Tombstones Purging (Pull Strategy)
 To optimize data transfers, prevent stale inventory display, and eliminate offline security risks:
@@ -187,9 +188,9 @@ For cashier authentication without cloud access:
 ### POS Sync Token & Remote Revocation Lifecycle
 To eliminate shared static secrets while maintaining high security across thousands of physical devices:
 * **Native HMAC-SHA256 Token (HS256):** Issued at `/api/pos/auth` using `node:crypto` and signed with a dedicated `SYNC_JWT_SECRET`. Tokens carry a 30-day validity window (`exp`) with tenant context (`empresa_id`, `user_id`, `role`, `tokenVersion`).
+* **Sliding Window Renewal:** Active terminals automatically receive a fresh `x-renewed-sync-token` response header on `/pull` and `/push` whenever fewer than 15 days remain before expiration, preventing unexpected lockouts on actively used registers.
 * **Secret Isolation:** `SYNC_JWT_SECRET` is decoupled from NextAuth web sessions (`AUTH_SECRET`). Rotating web dashboard secrets does not interrupt terminal operations, while rotating the sync secret invalidates all POS endpoints instantly.
-* **Instant Device Revocation via `tokenVersion`:** When an admin or security event increments `Empresa.tokenVersion` in PostgreSQL, all sync operations (`/pull` and `/push`) for that tenant fail immediately with `HTTP 401 TOKEN_REVOKED`.
-* **Reactive POS Lockout (`DeviceRevokedScreen`):** The POS client detects `TOKEN_REVOKED`, writes `tokenRevoked: true` to Dexie, halts transaction flows, and mounts a full-screen modal allowing the cashier to purge local state via `purgeAllTenantData()` and re-link the register.
+* **Instant Device Revocation vs. Inactivity Expiration:** When an admin or security event increments `Empresa.tokenVersion` in PostgreSQL, sync operations fail with `HTTP 401 TOKEN_REVOKED`, triggering `DeviceRevokedScreen` to purge local state via `purgeAllTenantData()` and re-link. In contrast, time-expired tokens with a valid signature and matching `tokenVersion` return `HTTP 401 TOKEN_EXPIRED`: the POS preserves all `PENDING` outbox records in Dexie and prompts inline re-authentication (`refreshPosSyncToken`) before syncing.
 
 ### Persistent Server-Side Brute-Force Lockout & Turnstile
 In addition to the client-side 2-tier PIN protections:
