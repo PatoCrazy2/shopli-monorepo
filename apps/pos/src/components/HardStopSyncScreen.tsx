@@ -4,6 +4,7 @@ import { Loader2, AlertTriangle, WifiOff, CheckCircle2, KeyRound, Mail, Lock } f
 import { db } from '../lib/db';
 import { pushToCloud } from '../lib/sync';
 import { refreshPosSyncToken, useAuth } from '../contexts/AuthContext';
+import { TurnstileWidget } from './TurnstileWidget';
 
 function formatSyncError(reason?: string, statusCode?: number): { message: string; isOffline: boolean } {
     if (!reason || reason === 'offline') {
@@ -54,6 +55,8 @@ export function HardStopSyncScreen() {
     // Estado para renovación inline de syncToken sin perder datos pendientes
     const [reauthEmail, setReauthEmail] = useState('');
     const [reauthPin, setReauthPin] = useState('');
+    const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+    const [turnstileResetKey, setTurnstileResetKey] = useState(0);
     const [isReauthing, setIsReauthing] = useState(false);
 
     // Observar todos los registros pendientes en Dexie
@@ -124,9 +127,10 @@ export function HardStopSyncScreen() {
         setIsOfflineError(false);
 
         try {
-            const authRes = await refreshPosSyncToken(reauthEmail, reauthPin);
+            const authRes = await refreshPosSyncToken(reauthEmail, reauthPin, turnstileToken);
             if (!authRes.success) {
                 setError(authRes.error || 'No se pudo renovar la sesión.');
+                setTurnstileResetKey((prev) => prev + 1);
                 return;
             }
 
@@ -210,9 +214,12 @@ export function HardStopSyncScreen() {
                             <input
                                 type="email"
                                 required
+                                autoCapitalize="none"
+                                autoCorrect="off"
+                                autoComplete="email"
                                 value={reauthEmail}
                                 onChange={(e) => setReauthEmail(e.target.value)}
-                                placeholder="Correo electrónico de la empresa"
+                                placeholder="Correo de cajero o encargado"
                                 className="w-full h-12 pl-11 pr-4 rounded-xl bg-zinc-950 border border-zinc-700 text-white text-sm placeholder:text-zinc-500 focus:outline-none focus:border-white"
                             />
                         </div>
@@ -230,6 +237,11 @@ export function HardStopSyncScreen() {
                                 className="w-full h-12 pl-11 pr-4 rounded-xl bg-zinc-950 border border-zinc-700 text-white text-sm tracking-[0.25em] placeholder:tracking-normal placeholder:text-zinc-500 focus:outline-none focus:border-white"
                             />
                         </div>
+                        <TurnstileWidget
+                            onToken={setTurnstileToken}
+                            resetKey={turnstileResetKey}
+                            theme="dark"
+                        />
                         <button
                             type="submit"
                             disabled={isReauthing || !reauthEmail || reauthPin.length !== 6}
