@@ -10,6 +10,14 @@ export interface PosTokenPayload {
   exp?: number;
 }
 
+export type PosTokenInspection =
+  | { status: 'valid'; payload: PosTokenPayload; shouldRefresh: boolean }
+  | { status: 'expired'; payload: PosTokenPayload }
+  | { status: 'invalid'; payload: null };
+
+export const POS_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 días
+export const POS_TOKEN_REFRESH_THRESHOLD_SECONDS = 15 * 24 * 60 * 60; // Renovar cuando queden < 15 días
+
 function base64UrlEncode(str: string): string {
   return Buffer.from(str)
     .toString('base64')
@@ -37,14 +45,17 @@ function getSyncJwtSecret(): string {
   return secret;
 }
 
-export function signPosSyncToken(payload: Omit<PosTokenPayload, 'iat' | 'exp'>): string {
+export function signPosSyncToken(
+  payload: Omit<PosTokenPayload, 'iat' | 'exp'>,
+  ttlSeconds = POS_TOKEN_TTL_SECONDS
+): string {
   const secret = getSyncJwtSecret();
   const header = { alg: 'HS256', typ: 'JWT' };
   const now = Math.floor(Date.now() / 1000);
   const fullPayload: PosTokenPayload = {
     ...payload,
     iat: now,
-    exp: now + 30 * 24 * 60 * 60,
+    exp: now + ttlSeconds,
   };
   const encodedHeader = base64UrlEncode(JSON.stringify(header));
   const encodedPayload = base64UrlEncode(JSON.stringify(fullPayload));
@@ -59,10 +70,15 @@ export function signPosSyncToken(payload: Omit<PosTokenPayload, 'iat' | 'exp'>):
   return `${dataToSign}.${signature}`;
 }
 
-export function verifyPosSyncToken(token: string): PosTokenPayload | null {
+/**
+ * Inspecciona un token JWT POS verificando su firma criptográfica primero,
+ * y distinguiendo claramente entre un token válido, uno expirado por tiempo (TOKEN_EXPIRED)
+ * y uno inválido/adulterado.
+ */
+export function inspectPosSyncToken(token: string): PosTokenInspection {
   try {
     const parts = token.split('.');
-    if (parts.length !== 3) return null;
+    if (parts.length !== 3) return { status: 'invalid', payload: null };
     const [encodedHeader, encodedPayload, signature] = parts;
     const secret = getSyncJwtSecret();
     const dataToSign = `${encodedHeader}.${encodedPayload}`;
@@ -76,19 +92,27 @@ export function verifyPosSyncToken(token: string): PosTokenPayload | null {
     const sigBuf = Buffer.from(signature);
     const expBuf = Buffer.from(expectedSignature);
     if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-      return null;
+      return { status: 'invalid', payload: null };
     }
     const payloadStr = base64UrlDecode(encodedPayload);
     const payload: PosTokenPayload = JSON.parse(payloadStr);
+    if (!payload.empresa_id || !payload.user_id || typeof payload.tokenVersion !== 'number') {
+      return { status: 'invalid', payload: null };
+    }
     const now = Math.floor(Date.now() / 1000);
     if (payload.exp && payload.exp < now) {
-      return null;
+      return { status: 'expired', payload };
     }
-    if (!payload.empresa_id || !payload.user_id || typeof payload.tokenVersion !== 'number') {
-      return null;
-    }
-    return payload;
+    const shouldRefresh = payload.exp
+      ? payload.exp - now < POS_TOKEN_REFRESH_THRESHOLD_SECONDS
+      : false;
+    return { status: 'valid', payload, shouldRefresh };
   } catch {
-    return null;
+    return { status: 'invalid', payload: null };
   }
+}
+
+export function verifyPosSyncToken(token: string): PosTokenPayload | null {
+  const inspection = inspectPosSyncToken(token);
+  return inspection.status === 'valid' ? inspection.payload : null;
 }

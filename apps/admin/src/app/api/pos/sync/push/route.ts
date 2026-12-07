@@ -124,7 +124,7 @@ const pushSyncSchema = z.object({
 });
 
 import { getCorsHeaders, handleCorsPreflight } from "@/lib/cors";
-import { verifyPosSyncToken } from "@/lib/pos-token";
+import { inspectPosSyncToken, signPosSyncToken } from "@/lib/pos-token";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { reconstructInitialStock, computeDynamicAuditItemMetrics } from "@/lib/dynamic-audit-math";
 
@@ -143,10 +143,18 @@ export async function POST(req: Request) {
     // 1. Extraer y verificar Token de Sincronización Bearer
     const authHeader = req.headers.get("authorization");
     let syncPayload = null;
+    let shouldRefreshToken = false;
+    let expiredPayload = null;
 
     if (authHeader && authHeader.startsWith("Bearer ")) {
       const token = authHeader.substring(7).trim();
-      syncPayload = verifyPosSyncToken(token);
+      const inspection = inspectPosSyncToken(token);
+      if (inspection.status === "valid") {
+        syncPayload = inspection.payload;
+        shouldRefreshToken = inspection.shouldRefresh;
+      } else if (inspection.status === "expired") {
+        expiredPayload = inspection.payload;
+      }
     }
 
     const { searchParams } = new URL(req.url);
@@ -178,6 +186,31 @@ export async function POST(req: Request) {
     }
 
     if (!empresaId) {
+      if (expiredPayload) {
+        const empCheck = await db.empresa.findUnique({
+          where: { id: expiredPayload.empresa_id },
+          select: { tokenVersion: true },
+        });
+        if (empCheck && empCheck.tokenVersion !== expiredPayload.tokenVersion) {
+          return NextResponse.json(
+            {
+              error: "TOKEN_REVOKED",
+              message:
+                "El token del dispositivo ha sido revocado o la sesión fue reiniciada. Por favor vuelva a vincular el terminal.",
+            },
+            { status: 401, headers: responseHeaders }
+          );
+        }
+        return NextResponse.json(
+          {
+            error: "TOKEN_EXPIRED",
+            message:
+              "La credencial de sincronización del dispositivo expiró por inactividad. Ingresa tu correo y PIN para renovarla sin perder tus ventas pendientes.",
+          },
+          { status: 401, headers: responseHeaders }
+        );
+      }
+
       return NextResponse.json(
         { error: "No autorizado. Token de sincronización inválido o ausente." },
         { status: 401, headers: responseHeaders }
@@ -224,6 +257,17 @@ export async function POST(req: Request) {
         },
         { status: 401, headers: responseHeaders }
       );
+    }
+
+    // 3.5 Renovación deslizante (Rolling Refresh): si quedan < 15 días, emitir token fresco
+    if (syncPayload && shouldRefreshToken) {
+      const renewedToken = signPosSyncToken({
+        empresa_id: empresa.id,
+        user_id: syncPayload.user_id,
+        role: syncPayload.role,
+        tokenVersion: empresa.tokenVersion,
+      });
+      responseHeaders.set("x-renewed-sync-token", renewedToken);
     }
 
     // 4. Validación de Suscripción SaaS
@@ -326,6 +370,10 @@ export async function POST(req: Request) {
 
     // 2. Transaccionalidad: Implementa un db.$transaction de Prisma. Todo el lote debe procesarse de forma atómica.
     await db.$transaction(async (tx) => {
+      // Lock transaccional por tenant en PostgreSQL para serializar lotes concurrentes de la misma empresa.
+      // Evita condiciones de carrera check-then-insert (P2002 en Venta.id) y dobles descuentos delta de inventario
+      // cuando el POS y su Service Worker disparan dos peticiones simultáneas. El lock se libera automáticamente en COMMIT/ROLLBACK.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${empresaId}))`;
 
       // 2.1 Para turnos: Realiza un upsert usando el UUID.
       for (const turno of turnos) {

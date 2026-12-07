@@ -83,9 +83,15 @@ export function LoginForm({
 
     // Cargar configuración inicial y usuarios locales
     const loadState = async () => {
-        const empresa = await db.meta.get('empresaId');
-        const configured = !!empresa?.value;
+        const [empresa, authExpired] = await Promise.all([
+            db.meta.get('empresaId'),
+            db.meta.get('syncAuthExpired'),
+        ]);
+        const configured = !!empresa?.value && !authExpired?.value;
         setIsConfigured(configured);
+        if (authExpired?.value) {
+            setErrorMessage('La sesión del dispositivo expiró por inactividad. Ingresa correo y PIN para renovarla sin perder datos locales.');
+        }
 
         if (configured) {
             const users = await db.users.where('role').anyOf(['CAJERO', 'ENCARGADO']).toArray();
@@ -204,7 +210,11 @@ export function LoginForm({
                     setErrorMessage(result.error || 'PIN incorrecto');
                     setPin('');
 
-                    if (result.isDeviceLocked && result.lockedUntil) {
+                    if (result.requiresReauth) {
+                        setEmail(selectedUser?.email || '');
+                        setSelectedUser(null);
+                        setIsConfigured(false);
+                    } else if (result.isDeviceLocked && result.lockedUntil) {
                         setDeviceLockoutRemaining(Math.ceil((result.lockedUntil - Date.now()) / 1000));
                     } else if (result.lockedUntil) {
                         setLockoutRemaining(Math.ceil((result.lockedUntil - Date.now()) / 1000));

@@ -42,7 +42,7 @@ export function useInventoryAuditWizard() {
 
     const currentProduct = auditProducts.length > 0 ? auditProducts[currentIndex] : null;
 
-    const handleNext = (): boolean => {
+    const handleNext = async (): Promise<boolean> => {
         if (!currentProduct) return false;
 
         const parsedCount = parseInt(countedAmount, 10);
@@ -56,7 +56,7 @@ export function useInventoryAuditWizard() {
         // 3. Si es el segundo intento fallido -> Requerir motivo.
 
         if (discrepancy === 0) {
-            recordResultAndProceed(discrepancy, parsedCount);
+            await recordResultAndProceed(discrepancy, parsedCount);
             return true;
         } else {
             // Hay discrepancia
@@ -75,13 +75,13 @@ export function useInventoryAuditWizard() {
                     alert("Debe seleccionar un motivo y dejar un comentario.");
                     return false;
                 }
-                recordResultAndProceed(discrepancy, parsedCount);
+                await recordResultAndProceed(discrepancy, parsedCount);
                 return true;
             }
         }
     };
 
-    const recordResultAndProceed = (discrepancy: number, countedAmount: number) => {
+    const recordResultAndProceed = async (discrepancy: number, countedAmount: number) => {
         if (!currentProduct) return;
 
         const itemResult = {
@@ -108,9 +108,9 @@ export function useInventoryAuditWizard() {
         if (currentIndex < auditProducts.length - 1) {
             setCurrentIndex(currentIndex + 1);
         } else {
-            // Finalizó la auditoría: Guardamos en Dexie y disparamos el cierre de turno
+            // Finalizó la auditoría: Esperamos a que Dexie persista el registro completo antes de iniciar el cierre de turno
             setIsComplete(true);
-            saveAudit(newResults);
+            await saveAudit(newResults);
         }
     };
 

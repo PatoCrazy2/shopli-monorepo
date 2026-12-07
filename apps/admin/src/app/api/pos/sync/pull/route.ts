@@ -69,7 +69,7 @@ export type PullSyncResponse = {
 };
 
 import { getCorsHeaders, handleCorsPreflight } from "@/lib/cors";
-import { verifyPosSyncToken } from "@/lib/pos-token";
+import { inspectPosSyncToken, signPosSyncToken } from "@/lib/pos-token";
 import { checkRateLimit } from "@/lib/rate-limit";
 
 export async function OPTIONS(req: Request) {
@@ -91,10 +91,18 @@ export async function GET(req: NextRequest) {
     // 1. Extraer y verificar Token de Sincronización Bearer
     const authHeader = req.headers.get("authorization");
     let syncPayload = null;
+    let shouldRefreshToken = false;
+    let expiredPayload = null;
 
     if (authHeader && authHeader.startsWith("Bearer ")) {
       const token = authHeader.substring(7).trim();
-      syncPayload = verifyPosSyncToken(token);
+      const inspection = inspectPosSyncToken(token);
+      if (inspection.status === "valid") {
+        syncPayload = inspection.payload;
+        shouldRefreshToken = inspection.shouldRefresh;
+      } else if (inspection.status === "expired") {
+        expiredPayload = inspection.payload;
+      }
     }
 
     // Compatibilidad Transicional: Soporte temporal para el cliente POS en producción
@@ -125,6 +133,32 @@ export async function GET(req: NextRequest) {
     }
 
     if (!empresaId) {
+      if (expiredPayload) {
+        // Si el token expiró por tiempo, verificar si además fue revocado por rotación de tokenVersion
+        const empCheck = await db.empresa.findUnique({
+          where: { id: expiredPayload.empresa_id },
+          select: { tokenVersion: true },
+        });
+        if (empCheck && empCheck.tokenVersion !== expiredPayload.tokenVersion) {
+          return NextResponse.json(
+            {
+              error: "TOKEN_REVOKED",
+              message:
+                "El token del dispositivo ha sido revocado o la sesión fue reiniciada. Por favor vuelva a vincular el terminal.",
+            },
+            { status: 401, headers: responseHeaders }
+          );
+        }
+        return NextResponse.json(
+          {
+            error: "TOKEN_EXPIRED",
+            message:
+              "La credencial de sincronización del dispositivo expiró por inactividad. Ingresa tu correo y PIN para renovarla sin perder tus ventas pendientes.",
+          },
+          { status: 401, headers: responseHeaders }
+        );
+      }
+
       return NextResponse.json(
         { error: "No autorizado. Token de sincronización inválido o ausente." },
         { status: 401, headers: responseHeaders }
@@ -171,6 +205,17 @@ export async function GET(req: NextRequest) {
         },
         { status: 401, headers: responseHeaders }
       );
+    }
+
+    // 3.5 Renovación deslizante (Rolling Refresh): si quedan < 15 días, emitir token fresco sin requerir re-login
+    if (syncPayload && shouldRefreshToken) {
+      const renewedToken = signPosSyncToken({
+        empresa_id: empresa.id,
+        user_id: syncPayload.user_id,
+        role: syncPayload.role,
+        tokenVersion: empresa.tokenVersion,
+      });
+      responseHeaders.set("x-renewed-sync-token", renewedToken);
     }
 
     // 4. Validación de Suscripción SaaS

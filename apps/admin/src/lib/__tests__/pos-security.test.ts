@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { signPosSyncToken, verifyPosSyncToken } from '../pos-token';
+import { signPosSyncToken, verifyPosSyncToken, inspectPosSyncToken } from '../pos-token';
 import { isOriginAllowed, getCorsHeaders, getAllowedOrigins } from '../cors';
 
 describe('POS Token Utility (HMAC-SHA256)', () => {
@@ -70,6 +70,40 @@ describe('POS Token Utility (HMAC-SHA256)', () => {
 
     const verified = verifyPosSyncToken(token);
     expect(verified).toBeNull();
+
+    const inspection = inspectPosSyncToken(token);
+    expect(inspection.status).toBe('expired');
+    if (inspection.status === 'expired') {
+      expect(inspection.payload.empresa_id).toBe(payload.empresa_id);
+      expect(inspection.payload.tokenVersion).toBe(1);
+    }
+    vi.restoreAllMocks();
+  });
+
+  it('flags tokens with less than 15 days remaining for rolling refresh', () => {
+    const payload = {
+      empresa_id: 'empresa-uuid-1234',
+      user_id: 'user-uuid-5678',
+      role: 'CAJERO',
+      tokenVersion: 1,
+    };
+
+    const freshToken = signPosSyncToken(payload);
+    const freshInspection = inspectPosSyncToken(freshToken);
+    expect(freshInspection.status).toBe('valid');
+    if (freshInspection.status === 'valid') {
+      expect(freshInspection.shouldRefresh).toBe(false);
+    }
+
+    // Avanzar el reloj 16 días (quedan 14 días < umbral de 15 días)
+    const now = Math.floor(Date.now() / 1000);
+    vi.spyOn(Date, 'now').mockReturnValue((now + 16 * 24 * 60 * 60) * 1000);
+
+    const agingInspection = inspectPosSyncToken(freshToken);
+    expect(agingInspection.status).toBe('valid');
+    if (agingInspection.status === 'valid') {
+      expect(agingInspection.shouldRefresh).toBe(true);
+    }
     vi.restoreAllMocks();
   });
 

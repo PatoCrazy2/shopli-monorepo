@@ -3,6 +3,7 @@ import { apiClient } from './api-client';
 
 export type SyncResult = {
   source: 'cloud' | 'cache';
+  reason?: 'auth_expired' | 'token_revoked' | 'subscription_suspended' | 'offline' | 'unconfigured';
   count?: { products: number; users: number };
 };
 
@@ -26,7 +27,7 @@ export async function pullFromCloud(): Promise<SyncResult> {
 
     if (!empresaId) {
       console.warn('Sincronización cancelada: Dispositivo no configurado con una Empresa.');
-      return { source: 'cache' };
+      return { source: 'cache', reason: 'unconfigured' };
     }
 
     const syncTokenRecord = await db.meta.get('syncToken');
@@ -59,25 +60,38 @@ export async function pullFromCloud(): Promise<SyncResult> {
         method: 'GET',
         params,
         headers,
+        onResponseHeaders: async (resHeaders) => {
+          const renewed = resHeaders.get('x-renewed-sync-token');
+          if (renewed) {
+            await db.meta.put({ key: 'syncToken', value: renewed });
+          }
+        },
       });
       // Si la petición tuvo éxito, aseguramos limpiar cualquier bandera previa
       await db.meta.put({ key: 'subscriptionSuspended', value: false });
       await db.meta.put({ key: 'tokenRevoked', value: false });
+      await db.meta.put({ key: 'syncAuthExpired', value: false });
     } catch (error: any) {
       if (error?.status === 401 && (error?.data?.error === 'TOKEN_REVOKED' || error?.message?.includes('revocado'))) {
         console.warn('⚠️ Token POS revocado por el servidor (HTTP 401 TOKEN_REVOKED). Bloqueando terminal.');
         await db.meta.put({ key: 'tokenRevoked', value: true });
-        return { source: 'cache' };
+        return { source: 'cache', reason: 'token_revoked' };
+      }
+
+      if (error?.status === 401) {
+        console.warn('⚠️ Token POS expirado o inválido durante Pull (HTTP 401). Requiere renovación de sesión.');
+        await db.meta.put({ key: 'syncAuthExpired', value: true });
+        return { source: 'cache', reason: 'auth_expired' };
       }
 
       if (error?.status === 402 || error?.isSubscriptionSuspended) {
         console.warn('⚠️ Suscripción de empresa suspendida (HTTP 402). Activando pantalla de bloqueo.');
         await db.meta.put({ key: 'subscriptionSuspended', value: true });
-        return { source: 'cache' };
+        return { source: 'cache', reason: 'subscription_suspended' };
       }
       // Offline o error de servidor (500)
       console.warn('Fallo la conexión con el servidor al sincronizar en el POS:', error.status || error);
-      return { source: 'cache' };
+      return { source: 'cache', reason: 'offline' };
     }
     
     await db.transaction("rw", [db.products, db.users, db.meta, db.inventory, db.branches, db.cart], async () => {
